@@ -1,233 +1,433 @@
-// Set up a bunch of variables
-var suits = ["spades", "diamonds", "clubs", "hearts"];
-var values = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"];
-var reversedDeck = getDeck(values, suits);
-var forwardDeck = new Array();
-var gameEnd = false;
-var winner = false;
-var bigLoser = false;
-var move = true;
-var moveCounter = 0;
-var leftOverArr = [];
-var tempArr;
-
-shuffle(reversedDeck);
-
+#!/usr/bin/env node
 /**
- * Function to flip a card from the revered deck to the forward deck
+ * One Handed Solitaire
+ *
+ * Flip cards one at a time onto a pile and look at the top 4 (A B C D, D = newest):
+ *   - A and D have the same value -> remove all 4
+ *   - A and D have the same suit  -> remove B and C
+ * Once the deck runs out, cards are pulled from the back of the pile to the front
+ * to try to make more matches. The goal is to get down to 0 cards.
+ *
+ * Usage:
+ *   node flipcard.js                        start an interactive prompt (type help())
+ *   node flipcard.js play [--seed N]        play one game and show every move
+ *   node flipcard.js stats [--games N]      play many games and print statistics
+ *   node flipcard.js until [--left N]       keep playing until a game ends with N cards left
+ *   node flipcard.js compare [--games N]    compare the endgame rules on the same decks
+ *
+ * Options:
+ *   --seed N            make results repeatable (any game can be replayed with its seed)
+ *   --games N           number of games for stats/compare (default 1,000,000)
+ *   --patience N|full   endgame: stop after N pulls in a row with no match (default 3).
+ *                       "full" keeps going until a whole pass of the pile finds nothing.
  */
-function flip() {
-    if(forwardDeck.length < 4) {
-        while(forwardDeck.length < 4 && reversedDeck.length > 0) {
-            forwardDeck.push(reversedDeck[reversedDeck.length - 1]);
-            reversedDeck.pop();
-        }
-    } else {
-        forwardDeck.push(reversedDeck[reversedDeck.length - 1]);
-        reversedDeck.pop();
-    }
+
+// Cards are numbers 0-51. Value = card % 13, suit = floor(card / 13).
+var VALUE_NAMES = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"];
+var SUIT_SYMBOLS = ["♠", "♦", "♣", "♥"];
+var VALUE = new Uint8Array(52);
+var SUIT = new Uint8Array(52);
+for (var c = 0; c < 52; c++) {
+    VALUE[c] = c % 13;
+    SUIT[c] = Math.floor(c / 13);
+}
+
+var DEFAULT_PATIENCE = 3;
+
+function cardName(card) {
+    return VALUE_NAMES[VALUE[card]] + SUIT_SYMBOLS[SUIT[card]];
 }
 
 /**
- * Function to determine if the current hand of cards can be played on 
+ * Seeded random number generator (mulberry32) so games can be replayed
  */
-function determine() {
-    var go = true;
-    move = true;
+function makeRng(seed) {
+    var state = seed >>> 0;
+    return function() {
+        state = (state + 0x6D2B79F5) | 0;
+        var t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
 
-    while(go && forwardDeck.length >= 4) {
-        if(forwardDeck[forwardDeck.length-1].Suit === forwardDeck[forwardDeck.length-4].Suit) {
-            forwardDeck.splice(forwardDeck.length-3, 2);
-            go = true;
-            moveCounter = 0;
-            continue;
-        }
-
-        if(forwardDeck[forwardDeck.length-1].Value === forwardDeck[forwardDeck.length-4].Value) {
-            forwardDeck.splice(forwardDeck.length-4, 4);
-            go = true;
-            moveCounter = 0;
-            continue;
-        }
-
-        go = false;
-
-        if(gameEnd == true && moveCounter == 3) {
-            move = false;
-        }
-    }
-
-    if(reversedDeck.length == 0) {
-        gameEnd = true; 
-    }
+function randomSeed() {
+    return Math.floor(Math.random() * 4294967296);
 }
 
 /**
- * Function to start the process of the "End Game". This is when there are no more cards in the reversed
- * deck but play still continues with the cards at the back of the forward deck
+ * Fill `deck` with a fresh deck shuffled from `seed`. Fisher-Yates gives every
+ * ordering an equal chance and only needs 51 swaps.
  */
-function initiateEndGame() {
-    while(move) {
-        forwardDeck.push(forwardDeck.shift());
-        moveCounter++;
-        determine();
-        if(forwardDeck.length < 4) {
-            break;
+function shuffledDeck(seed, deck) {
+    deck = deck || new Uint8Array(52);
+    var rng = makeRng(seed);
+    for (var i = 0; i < 52; i++) deck[i] = i;
+    for (var i = 51; i > 0; i--) {
+        var j = Math.floor(rng() * (i + 1));
+        var tmp = deck[i];
+        deck[i] = deck[j];
+        deck[j] = tmp;
+    }
+    return deck;
+}
+
+// The pile is a ring buffer, so pulling a card from the back is O(1) instead of Array.shift()
+var pile = new Uint8Array(64);
+var head = 0;
+var size = 0;
+
+function at(i) {
+    return pile[(head + i) & 63];
+}
+
+function pileToArray() {
+    var arr = [];
+    for (var i = 0; i < size; i++) arr.push(at(i));
+    return arr;
+}
+
+/**
+ * Remove matches from the top of the pile until there are none left.
+ * Returns the number of cards removed.
+ */
+function collapse(result, log) {
+    var removed = 0;
+    while (size >= 4) {
+        var d = at(size - 1);
+        var a = at(size - 4);
+        if (SUIT[a] === SUIT[d]) {
+            if (log) log(`  ${cardName(a)} … ${cardName(d)} same suit: remove ${cardName(at(size - 3))} ${cardName(at(size - 2))}`);
+            pile[(head + size - 3) & 63] = d;
+            size -= 2;
+            removed += 2;
+            result.pairs++;
+        } else if (VALUE[a] === VALUE[d]) {
+            if (log) log(`  ${cardName(a)} … ${cardName(d)} same value: remove all 4`);
+            size -= 4;
+            removed += 4;
+            result.quads++;
         } else {
-            initiateEndGame();
+            break;
         }
     }
+    if (removed > result.maxChain) result.maxChain = removed;
+    return removed;
 }
 
 /**
- * Shuffle a "deck of cards". It is just an array of objects
- * @param {Array} deck 
+ * Play one game with the given deck (deck[0] is flipped first).
+ * `patience` is how many pulls in a row without a match before giving up (Infinity = full pass).
  */
-function shuffle(deck)
-{
-	// for 1000 turns
-	// switch the values of two random cards
-	for (var i = 0; i < 1000; i++)
-	{
-		var location1 = Math.floor((Math.random() * deck.length));
-		var location2 = Math.floor((Math.random() * deck.length));
-		var tmp = deck[location1];
+function playDeck(deck, patience, log) {
+    var result = { left: 0, leftBeforeEndgame: 0, pairs: 0, quads: 0, maxChain: 0, pulls: 0 };
+    head = 0;
+    size = 0;
 
-		deck[location1] = deck[location2];
-		deck[location2] = tmp;
+    for (var i = 0; i < deck.length; i++) {
+        pile[(head + size) & 63] = deck[i];
+        size++;
+        if (log) log(`Flip ${cardName(deck[i])}`.padEnd(10) + `| ${pileToArray().slice(-4).map(cardName).join(" ")}`);
+        collapse(result, log);
     }
-    // console.log(`Starting deck:\n ${reversedDeck}`)
+
+    result.leftBeforeEndgame = size;
+    if (log && size >= 4) log(`\nDeck empty with ${size} cards in the pile. Pulling from the back...`);
+
+    var idle = 0;
+    while (size >= 4 && idle < patience && idle < size) {
+        var card = pile[head];
+        head = (head + 1) & 63;
+        pile[(head + size - 1) & 63] = card;
+        result.pulls++;
+        if (log) log(`Pull ${cardName(card)}`.padEnd(10) + `| ${pileToArray().slice(-4).map(cardName).join(" ")}`);
+        idle = collapse(result, log) > 0 ? 0 : idle + 1;
+    }
+
+    result.left = size;
+    return result;
+}
+
+function parsePatience(value) {
+    if (value === undefined || value === null) return DEFAULT_PATIENCE;
+    if (value === "full" || value === Infinity) return Infinity;
+    var n = Number(value);
+    if (!(n >= 1)) throw new Error(`patience must be a number >= 1 or "full", got ${value}`);
+    return n;
 }
 
 /**
- * Function to create the initial deck of cards
+ * Play one game and print every move
  */
-function getDeck()
-{
-	var deck = new Array();
+function play(options) {
+    if (typeof options === "number") options = { seed: options };
+    options = options || {};
+    var seed = options.seed !== undefined ? Number(options.seed) >>> 0 : randomSeed();
+    var patience = parsePatience(options.patience);
+    var lines = [];
+    var result = playDeck(shuffledDeck(seed), patience, options.quiet ? null : (line) => lines.push(line));
 
-	for(var i = 0; i < suits.length; i++)
-	{
-		for(var x = 0; x < values.length; x++)
-		{
-			var card = {Value: values[x], Suit: suits[i]};
-			deck.push(card);
-		}
-	}
-
-	return deck;
+    if (!options.quiet) console.log(lines.join("\n"));
+    console.log(`\nSeed ${seed}: ${result.left} cards left` + (result.left === 0 ? " - you won!" : ""));
+    if (result.left > 0) console.log(`Pile: ${pileToArray().map(cardName).join(" ")}`);
+    return result;
 }
 
 /**
- * Function to play the actual game
+ * Play many games and collect the raw numbers
  */
-function play() {
-    while(!gameEnd) {
-        flip();
-        determine();
-    }
+function simulate(games, options) {
+    options = options || {};
+    games = Math.floor(games || 1000000);
+    var seed = options.seed !== undefined ? Number(options.seed) >>> 0 : randomSeed();
+    var patience = parsePatience(options.patience);
+    var master = makeRng(seed);
+    var deck = new Uint8Array(52);
 
-    if(forwardDeck.length >= 4) {
-        initiateEndGame();
-    }
+    var stats = {
+        games: games,
+        seed: seed,
+        patience: patience,
+        wins: 0,
+        leftHistogram: new Array(53).fill(0),
+        totalPairs: 0,
+        totalQuads: 0,
+        endgameHelped: 0,
+        winsNeedingEndgame: 0,
+        maxChain: 0,
+        maxChainSeed: null,
+        longestLosingStreak: 0,
+        firstWinSeed: null,
+        worstSeed: null,
+        worstLeft: -1,
+        ms: 0,
+    };
 
-    if(forwardDeck.length == 0) {
-        winner = true;
+    var streak = 0;
+    var start = Date.now();
+    for (var g = 0; g < games; g++) {
+        var gameSeed = Math.floor(master() * 4294967296);
+        var r = playDeck(shuffledDeck(gameSeed, deck), patience);
+
+        stats.leftHistogram[r.left]++;
+        stats.totalPairs += r.pairs;
+        stats.totalQuads += r.quads;
+        if (r.left < r.leftBeforeEndgame) stats.endgameHelped++;
+        if (r.maxChain > stats.maxChain) {
+            stats.maxChain = r.maxChain;
+            stats.maxChainSeed = gameSeed;
+        }
+        if (r.left > stats.worstLeft) {
+            stats.worstLeft = r.left;
+            stats.worstSeed = gameSeed;
+        }
+        if (r.left === 0) {
+            stats.wins++;
+            if (r.leftBeforeEndgame > 0) stats.winsNeedingEndgame++;
+            if (stats.firstWinSeed === null) stats.firstWinSeed = gameSeed;
+            streak = 0;
+        } else if (++streak > stats.longestLosingStreak) {
+            stats.longestLosingStreak = streak;
+        }
     }
-    if(forwardDeck.length == 52) {
-        bigLoser = true;
+    stats.ms = Date.now() - start;
+    return stats;
+}
+
+function percentile(histogram, total, p) {
+    var target = p * total;
+    var running = 0;
+    for (var i = 0; i < histogram.length; i++) {
+        running += histogram[i];
+        if (running >= target) return i;
     }
-    console.log(forwardDeck);
-    console.log(`You had ${forwardDeck.length} cards left.`)
-    leftOverArr.push(forwardDeck.length);
+    return histogram.length - 1;
+}
+
+function pct(n, total) {
+    return (100 * n / total).toFixed(3) + "%";
 }
 
 /**
- * Play one round of the game
+ * Play many games and print statistics
  */
-play();
+function stats(games, options) {
+    var s = simulate(games, options);
+    var n = s.games;
+    var hist = s.leftHistogram;
+
+    var sum = 0, sumSq = 0, min = 52, max = 0;
+    for (var i = 0; i <= 52; i++) {
+        if (!hist[i]) continue;
+        sum += i * hist[i];
+        sumSq += i * i * hist[i];
+        if (i < min) min = i;
+        if (i > max) max = i;
+    }
+    var mean = sum / n;
+    var sd = Math.sqrt(Math.max(0, sumSq / n - mean * mean));
+
+    // Each game is independent, so "games until a win" is geometric with p = win rate.
+    // No need to actually replay games until a win to get these numbers.
+    var p = s.wins / n;
+    var z = 1.96;
+    var wilsonCenter = (p + z * z / (2 * n)) / (1 + z * z / n);
+    var wilsonHalf = (z / (1 + z * z / n)) * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n));
+    var gamesUntil = (q) => p > 0 ? Math.ceil(Math.log(1 - q) / Math.log(1 - p)) : Infinity;
+
+    console.log(`\n${n.toLocaleString()} games in ${(s.ms / 1000).toFixed(2)}s ` +
+        `(${Math.round(n / Math.max(s.ms, 1) * 1000).toLocaleString()} games/sec), seed ${s.seed}, patience ${s.patience}`);
+
+    console.log(`\nWins`);
+    console.log(`  Win rate:                  ${pct(s.wins, n)}  (1 in ${p > 0 ? Math.round(1 / p).toLocaleString() : "∞"})`);
+    console.log(`  95% confidence interval:   ${pct(wilsonCenter - wilsonHalf, 1)} - ${pct(wilsonCenter + wilsonHalf, 1)}`);
+    console.log(`  Average games to win:      ${p > 0 ? (1 / p).toFixed(1) : "∞"}`);
+    console.log(`  Median games to win:       ${gamesUntil(0.5)}`);
+    console.log(`  90% chance of a win within ${gamesUntil(0.9)} games`);
+    console.log(`  Wins that needed endgame:  ${s.wins ? pct(s.winsNeedingEndgame, s.wins) : "-"}`);
+    console.log(`  Longest losing streak:     ${s.longestLosingStreak.toLocaleString()}`);
+    if (s.firstWinSeed !== null) console.log(`  A winning game to replay:  node flipcard.js play --seed ${s.firstWinSeed}`);
+
+    console.log(`\nCards left over`);
+    console.log(`  Mean ${mean.toFixed(2)}, std dev ${sd.toFixed(2)}, min ${min}, max ${max}`);
+    console.log(`  Percentiles: 10th ${percentile(hist, n, 0.1)}, 25th ${percentile(hist, n, 0.25)}, ` +
+        `median ${percentile(hist, n, 0.5)}, 75th ${percentile(hist, n, 0.75)}, 90th ${percentile(hist, n, 0.9)}`);
+    console.log(`  Worst game (${s.worstLeft} left):      node flipcard.js play --seed ${s.worstSeed}`);
+
+    console.log(`\nMoves per game`);
+    console.log(`  Same-suit removals (2 cards):  ${(s.totalPairs / n).toFixed(2)}`);
+    console.log(`  Same-value removals (4 cards): ${(s.totalQuads / n).toFixed(2)}`);
+    console.log(`  Endgame removed cards in:      ${pct(s.endgameHelped, n)} of games`);
+    console.log(`  Biggest chain from one card:   ${s.maxChain} cards (node flipcard.js play --seed ${s.maxChainSeed})`);
+
+    // Cards are always removed 2 or 4 at a time, so only even counts can be left
+    console.log(`\nDistribution of cards left (only even numbers are possible)`);
+    var peak = Math.max.apply(null, hist);
+    for (var i = 0; i <= max; i += 2) {
+        var bar = "█".repeat(Math.round(40 * hist[i] / peak));
+        console.log(`  ${String(i).padStart(2)} ${pct(hist[i], n).padStart(8)} ${bar}`);
+    }
+}
 
 /**
- * Play games until you win. Print how many games it took to win
+ * Keep playing until a game ends with exactly `left` cards (0 = a win, 52 = nothing matched)
  */
-// var counter = 0;
-// while(!bigLoser) {
-//     reversedDeck = getDeck(values, suits);
-//     shuffle(reversedDeck);
-//     tempArr = reversedDeck.slice(0);
-//     forwardDeck = new Array();
-//     gameEnd = false;
-//     winner = false;
-//     counter++;
-//     moveCounter = 0;
-//     play();
-// }
+function until(left, options) {
+    left = left === undefined ? 0 : Number(left);
+    if (left % 2 !== 0 || left < 0 || left > 52) {
+        console.log(`Only even numbers from 0 to 52 can be left over.`);
+        return;
+    }
+    options = options || {};
+    var seed = options.seed !== undefined ? Number(options.seed) >>> 0 : randomSeed();
+    var patience = parsePatience(options.patience);
+    var limit = options.max ? Number(options.max) : 1e9;
+    var master = makeRng(seed);
+    var deck = new Uint8Array(52);
+    var start = Date.now();
 
-// console.log(`It took ${counter} games to get a game where you had 52 cards left over.`);
-// console.log(`This was the deck for that:\n ${tempArr}`);
+    for (var g = 1; g <= limit; g++) {
+        var gameSeed = Math.floor(master() * 4294967296);
+        if (playDeck(shuffledDeck(gameSeed, deck), patience).left === left) {
+            console.log(`It took ${g.toLocaleString()} games (${((Date.now() - start) / 1000).toFixed(2)}s) to get ${left} cards left.`);
+            console.log(`Starting deck (first flip first): ${Array.from(deck).map(cardName).join(" ")}`);
+            console.log(`Replay it: node flipcard.js play --seed ${gameSeed}` + (patience !== DEFAULT_PATIENCE ? ` --patience ${patience === Infinity ? "full" : patience}` : ""));
+            return gameSeed;
+        }
+    }
+    console.log(`No game with ${left} cards left in ${limit.toLocaleString()} games.`);
+}
 
 /**
- * Play a lot of games to get some statistical data
- * Takes about a minute to run, could be optimized but I just wanted data
+ * Play the same decks with the default endgame and a full-pass endgame
  */
+function compare(games, options) {
+    options = options || {};
+    var seed = options.seed !== undefined ? Number(options.seed) >>> 0 : randomSeed();
+    games = Math.floor(games || 1000000);
+    var rules = [DEFAULT_PATIENCE, 10, Infinity];
+    console.log(`\n${games.toLocaleString()} identical decks per rule (seed ${seed})\n`);
+    console.log(`  Patience   Win rate    1 in    Mean left`);
+    rules.forEach((patience) => {
+        var s = simulate(games, { seed: seed, patience: patience });
+        var sum = s.leftHistogram.reduce((acc, count, left) => acc + count * left, 0);
+        console.log(`  ${String(patience === Infinity ? "full" : patience).padEnd(9)}  ${pct(s.wins, s.games).padStart(8)}  ` +
+            `${(s.wins ? Math.round(s.games / s.wins).toLocaleString() : "∞").padStart(6)}    ${(sum / s.games).toFixed(2)}`);
+    });
+}
 
-// var averagesArr = [];
-// var medianArr = [];
-// for(let j = 0; j < 100; j++) {
-//     var counterArr = [];
-//     var counter = 0;
-//     for(var i = 0; i < 100; i++) {
-//         reversedDeck = getDeck(values, suits);
-//         shuffle(reversedDeck);
-//         forwardDeck = new Array();
-//         gameEnd = false;
-//         winner = false;
-//         moveCounter = 0;
-//         counter = 0;
-    
-//         while(!winner) {
-//             reversedDeck = getDeck(values, suits);
-//             shuffle(reversedDeck);
-//             forwardDeck = new Array();
-//             gameEnd = false;
-//             winner = false;
-//             counter++;
-//             moveCounter = 0;
-//             play();
-//         }
-//         counterArr.push(counter);
-//         medianArr.push(counter);
-//     }
-        
-//     var totalGames = counterArr.reduce((a, b) => a + b, 0);
-//     var averageGames = totalGames/100;
-    
-//     averagesArr.push(averageGames);
-// }
+function help() {
+    console.log(`
+Commands (from the terminal: node flipcard.js <command> [--option value])
+  play({ seed, patience, quiet })    play one game and show every move
+  stats(games, { seed, patience })   play many games and print statistics
+  until(left, { seed, patience })    play until a game ends with \`left\` cards (default 0 = win)
+  compare(games, { seed })           compare endgame rules on the same decks
+  simulate(games, { seed, patience }) return the raw statistics object
+  help()                             show this message
 
-// // Mean of all games needed to play to win
-// var totalMeans = averagesArr.reduce((a, b) => a + b, 0);
-// var grandMean = totalMeans/100;
+Examples
+  play()            play(12345)          stats(100000)
+  until(52)         compare(200000)      stats(1e6, { patience: "full" })
+`);
+}
 
-// // Median number of games needed to win
-// const arrSort = medianArr.sort((a, b) => a - b);
-// const mid = Math.ceil(medianArr.length / 2);
-// const median = medianArr.length % 2 == 0 ? (arrSort[mid] + arrSort[mid - 1]) / 2 : arrSort[mid - 1];
+function parseArgs(argv) {
+    var options = {};
+    var positional = [];
+    for (var i = 0; i < argv.length; i++) {
+        if (argv[i].startsWith("--")) {
+            var key = argv[i].slice(2);
+            var next = argv[i + 1];
+            if (next === undefined || next.startsWith("--")) {
+                options[key] = true;
+            } else {
+                options[key] = next;
+                i++;
+            }
+        } else {
+            positional.push(argv[i]);
+        }
+    }
+    return { command: positional[0], args: positional.slice(1), options: options };
+}
 
-// // Mean of left over cards
-// var totalCards = leftOverArr.reduce((a, b) => a + b, 0);
-// var leftOverMean = totalCards/leftOverArr.length;
+function startRepl() {
+    console.log(`One Handed Solitaire. Type help() for commands, .exit to quit.`);
+    var replServer = require("repl").start({ prompt: "solitaire> ", ignoreUndefined: true });
+    Object.assign(replServer.context, { play, stats, until, compare, simulate, help });
+}
 
-// // Median number of left over cards
-// var sortedLeftOverArr = leftOverArr.sort((a, b) => a - b);
-// const leftOverMid = Math.ceil(leftOverArr.length / 2);
-// const leftOverMedian = leftOverArr.length % 2 == 0 ? (sortedLeftOverArr[mid] + sortedLeftOverArr[mid - 1]) / 2 : sortedLeftOverArr[mid - 1];
+function main() {
+    var { command, args, options } = parseArgs(process.argv.slice(2));
+    switch (command) {
+        case undefined:
+        case "repl":
+            startRepl();
+            break;
+        case "play":
+            play({ seed: options.seed ?? args[0], patience: options.patience, quiet: options.quiet });
+            break;
+        case "stats":
+            stats(Number(options.games ?? args[0] ?? 1000000), options);
+            break;
+        case "until":
+            until(options.left ?? args[0] ?? 0, options);
+            break;
+        case "compare":
+            compare(Number(options.games ?? args[0] ?? 1000000), options);
+            break;
+        case "help":
+        case "--help":
+            help();
+            break;
+        default:
+            console.log(`Unknown command "${command}".`);
+            help();
+            process.exitCode = 1;
+    }
+}
 
-// console.log(`Average games needed to win: ${grandMean}`);
-// console.log(`Median games needed to win: ${median}`);
-// console.log(`Min games played: ${arrSort[0]}`)
-// console.log(`Max games played: ${arrSort[arrSort.length-1]}`)
-// console.log(`Average left over cards: ${leftOverMean}`);
-// console.log(`Median left over cards: ${leftOverMedian}`);
-// console.log(`Min left over cards: ${sortedLeftOverArr[0]}`);
-// console.log(`Max left over cards: ${sortedLeftOverArr[sortedLeftOverArr.length-1]}`);
+module.exports = { play, stats, until, compare, simulate, playDeck, shuffledDeck };
+
+if (require.main === module) main();
